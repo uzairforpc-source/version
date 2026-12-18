@@ -1,0 +1,54 @@
+name: Build SimpleCallActor IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios/SimpleCallActor
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        working-directory: ios/SimpleCallActor
+        run: |
+          xcodebuild \
+            -project SimpleCallActor.xcodeproj \
+            -scheme SimpleCallActor \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        working-directory: ios/SimpleCallActor
+        run: |
+          mkdir -p ipa_stage/Payload
+          cp -R build/Build/Products/Release-iphoneos/SimpleCallActor.app ipa_stage/Payload/
+          cd ipa_stage
+          zip -qry ../SimpleCallActor.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SimpleCallActor-ipa
+          path: ios/SimpleCallActor/SimpleCallActor.ipa
+          if-no-files-found: error

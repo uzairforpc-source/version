@@ -1,0 +1,6 @@
+{
+  "name": "SimpleCallActor iOS",
+  "description": "SimpleCallActor iOS project and GitHub Actions IPA build workflow.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
