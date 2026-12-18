@@ -20,10 +20,11 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: SimpleCallActor
+        excludes:
+          - Info.plist
     info:
       path: SimpleCallActor/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.trrn.relay.actor
         INFOPLIST_FILE: SimpleCallActor/Info.plist
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

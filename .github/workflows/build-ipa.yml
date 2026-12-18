@@ -26,17 +26,43 @@ jobs:
 
       - name: Build unsigned iOS app
         working-directory: ios/SimpleCallActor
+        shell: bash
         run: |
+          set -o pipefail
           xcodebuild \
             -project SimpleCallActor.xcodeproj \
             -scheme SimpleCallActor \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee build.log
+
+      - name: Report build errors on failure
+        if: failure()
+        working-directory: ios/SimpleCallActor
+        shell: bash
+        run: |
+          if [ -f build.log ]; then
+            echo "### xcodebuild errors" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            grep -E "error:|BUILD FAILED|fatal:" build.log | head -n 50 >> "$GITHUB_STEP_SUMMARY" || tail -n 50 build.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            grep -E "error:" build.log | head -n 10 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done || true
+          fi
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ios/SimpleCallActor/build.log
+          if-no-files-found: ignore
 
       - name: Package IPA
         working-directory: ios/SimpleCallActor

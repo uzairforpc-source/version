@@ -112,7 +112,9 @@ final class ActorClient: ObservableObject {
             guard let self else { return }
             for result in results {
                 if case let .service(name, type, domain, _) = result.endpoint {
-                    self.resolveBonjourEndpoint(name: name, type: type, domain: domain)
+                    Task { @MainActor in
+                        self.resolveBonjourEndpoint(name: name, type: type, domain: domain)
+                    }
                 }
             }
         }
@@ -563,11 +565,11 @@ final class ActorClient: ObservableObject {
         }
     }
 
-    private static func cleanHostString(_ raw: String) -> String {
+    nonisolated private static func cleanHostString(_ raw: String) -> String {
         raw.split(separator: "%").first.map(String.init) ?? raw
     }
 
-    private static func tcpProbe(ip: String, port: UInt16, timeoutMs: Int) async -> Bool {
+    nonisolated private static func tcpProbe(ip: String, port: UInt16, timeoutMs: Int) async -> Bool {
         await withCheckedContinuation { continuation in
             let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: port)!)
             let conn = NWConnection(to: endpoint, using: .tcp)
@@ -604,7 +606,7 @@ final class ActorClient: ObservableObject {
         }
     }
 
-    private static func getLocalWiFiAddress() -> String? {
+    nonisolated private static func getLocalWiFiAddress() -> String? {
         var address: String?
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         if getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr {
