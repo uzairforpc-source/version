@@ -29,15 +29,30 @@ final class ActorClient: ObservableObject {
         callState == .dialing || callState == .ringing || callState == .active
     }
 
+    private struct PendingHangup {
+        let requestId: String?
+        let number: String
+        let simSlot: Int
+        let reason: String
+        let createdAt: Date
+        var sendFailed: Bool = false
+    }
+
     private let deviceId: String
     private var webSocketTask: URLSessionWebSocketTask?
     private let urlSession = URLSession(configuration: .default)
     private var browser: NWBrowser?
+    private var probeTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var durationTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var hangupRetryTask: Task<Void, Never>?
+    private var endResetTask: Task<Void, Never>?
     private var audioBridge: IosUdpAudioBridge?
     private var activeSessionToken: String?
+    private var activeRequestId: String?
+    private var currentCallRecorded: Bool = false
+    private var pendingHangup: PendingHangup?
     private var reconnectAttempt: Int = 0
     private var pendingPasscode: String?
 
@@ -74,6 +89,28 @@ final class ActorClient: ObservableObject {
         }
 
         startDiscovery()
+    }
+
+    func handleAppBecameActive() {
+        guard isBound else { return }
+        if let task = webSocketTask, connectionState == .connected {
+            let hostIp = discoveredHostIp ?? defaults.string(forKey: Keys.boundHostIp) ?? ""
+            task.sendPing { [weak self] error in
+                guard let self, error != nil else { return }
+                Task { @MainActor in
+                    self.handleSocketClosed(task: task, hostIp: hostIp)
+                }
+            }
+            if let pendingHangup, Date().timeIntervalSince(pendingHangup.createdAt) < 30 {
+                sendHangupEnvelope(pendingHangup)
+            }
+        } else if connectionState != .connecting,
+                  let ip = discoveredHostIp ?? defaults.string(forKey: Keys.boundHostIp),
+                  !ip.isEmpty,
+                  let token = defaults.string(forKey: Keys.boundToken),
+                  !token.isEmpty {
+            connectWebSocket(ip: ip, pin: nil, token: token)
+        }
     }
 
     func selectSimSlot(_ slot: Int) {
@@ -120,14 +157,16 @@ final class ActorClient: ObservableObject {
         }
         nwBrowser.start(queue: .main)
 
-        Task {
-            await probeCommonHostAddresses()
+        probeTask = Task { [weak self] in
+            await self?.probeCommonHostAddresses()
         }
     }
 
     private func stopBrowser() {
         browser?.cancel()
         browser = nil
+        probeTask?.cancel()
+        probeTask = nil
     }
 
     private func resolveBonjourEndpoint(name: String, type: String, domain: String) {
@@ -178,11 +217,15 @@ final class ActorClient: ObservableObject {
         await withTaskGroup(of: String?.self) { group in
             var index = 0
             let batchSize = 24
-            while index < unique.count {
+            while index < unique.count && !Task.isCancelled {
+                if connectionState == .connected || connectionState == .connecting {
+                    return
+                }
                 let slice = unique[index..<min(index + batchSize, unique.count)]
                 index += batchSize
                 for ip in slice {
                     group.addTask {
+                        guard !Task.isCancelled else { return nil }
                         let reachable = await Self.tcpProbe(ip: ip, port: ActorConstants.wsPort, timeoutMs: 320)
                         return reachable ? ip : nil
                     }
@@ -199,14 +242,14 @@ final class ActorClient: ObservableObject {
             }
         }
 
-        if discoveredHostIp == nil && !isBound {
+        if !Task.isCancelled && discoveredHostIp == nil && !isBound {
             connectionState = .disconnected
             statusDetail = "Actual phone not found yet. Make sure both phones are on the same Wi-Fi or Hotspot."
         }
     }
 
     private func handleHostFound(_ ip: String) {
-        if discoveredHostIp == ip && connectionState == .connected { return }
+        if discoveredHostIp == ip && (connectionState == .connected || connectionState == .connecting) { return }
         discoveredHostIp = ip
         manualHostIp = ip
 
@@ -287,6 +330,7 @@ final class ActorClient: ObservableObject {
         task.receive { [weak self] result in
             guard let self else { return }
             Task { @MainActor in
+                guard task === self.webSocketTask else { return }
                 switch result {
                 case .success(let message):
                     if case let .string(text) = message {
@@ -294,7 +338,7 @@ final class ActorClient: ObservableObject {
                     }
                     self.receiveLoop(task: task, hostIp: hostIp)
                 case .failure:
-                    self.handleSocketClosed(hostIp: hostIp)
+                    self.handleSocketClosed(task: task, hostIp: hostIp)
                 }
             }
         }
@@ -311,6 +355,8 @@ final class ActorClient: ObservableObject {
             let token = env.sessionToken ?? ""
             activeSessionToken = token
             pendingPasscode = nil
+            discoveredHostIp = hostIp
+            manualHostIp = hostIp
             defaults.set(true, forKey: Keys.isBound)
             defaults.set(hostIp, forKey: Keys.boundHostIp)
             defaults.set(token, forKey: Keys.boundToken)
@@ -318,8 +364,17 @@ final class ActorClient: ObservableObject {
             reconnectAttempt = 0
             connectionState = .connected
             statusDetail = "Ready"
-            errorBanner = nil
-            startHeartbeat()
+            if pendingHangup == nil {
+                errorBanner = nil
+            }
+            stopBrowser()
+            if let task = webSocketTask {
+                startHeartbeat(for: task, hostIp: hostIp)
+            }
+            if let pending = pendingHangup, Date().timeIntervalSince(pending.createdAt) < 30 {
+                sendHangupEnvelope(pending)
+                startHangupRetryLoop()
+            }
 
         case "AUTH_ERROR":
             pendingPasscode = nil
@@ -355,47 +410,87 @@ final class ActorClient: ObservableObject {
         case "CALL_STATE":
             let nextState = RemoteCallState(rawValue: env.state ?? "IDLE") ?? .idle
             let prevState = callState
+            if let reqId = env.requestId, !reqId.isEmpty {
+                activeRequestId = reqId
+            }
+
+            // If user already tapped hangup on iPhone and the Actual phone still reports an active call,
+            // immediately re-send HANGUP instead of reviving the call screen.
+            if let pending = pendingHangup,
+               (nextState == .dialing || nextState == .ringing || nextState == .active),
+               Date().timeIntervalSince(pending.createdAt) < 30 {
+                sendHangupEnvelope(pending)
+                return
+            }
+
+            endResetTask?.cancel()
+            endResetTask = nil
             callState = nextState
             if let num = env.number, !num.isEmpty {
                 activeNumber = num
             }
-            if nextState == .active && prevState != .active {
-                startCallTimer()
+
+            if nextState == .dialing || nextState == .ringing || nextState == .active {
+                if prevState == .idle || prevState == .ended || prevState == .failed {
+                    currentCallRecorded = false
+                }
+                if nextState == .active && prevState != .active {
+                    startCallTimer()
+                }
             } else if nextState == .idle || nextState == .ended || nextState == .failed {
-                if !activeNumber.isEmpty && (prevState == .active || prevState == .dialing || prevState == .ringing) {
+                clearPendingHangup()
+                if !currentCallRecorded && !activeNumber.isEmpty && (prevState == .active || prevState == .dialing || prevState == .ringing) {
                     recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec)
+                    currentCallRecorded = true
                 }
                 stopCallTimer()
-                audioBridge?.stop()
-                audioBridge = nil
+                stopAudioBridge()
                 muted = false
                 speakerOn = false
                 if nextState == .failed {
                     errorBanner = env.reason ?? "Call could not be completed."
                 }
-                Task {
-                    try? await Task.sleep(nanoseconds: 650_000_000)
-                    await MainActor.run {
-                        if self.callState == .ended || self.callState == .failed {
-                            self.callState = .idle
-                            self.callDurationSec = 0
+                if nextState == .idle {
+                    callDurationSec = 0
+                    activeNumber = ""
+                    activeRequestId = nil
+                } else {
+                    endResetTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 650_000_000)
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            guard let self else { return }
+                            if self.callState == .ended || self.callState == .failed {
+                                self.callState = .idle
+                                self.callDurationSec = 0
+                                self.activeNumber = ""
+                                self.activeRequestId = nil
+                            }
                         }
                     }
                 }
             }
 
         case "AUDIO_START":
+            guard pendingHangup == nil, isInCall else { return }
             if let token = activeSessionToken, let ip = discoveredHostIp {
-                let udpPort = UInt16(env.udpPort ?? Int(ActorConstants.udpPort))
-                audioBridge?.stop()
-                let bridge = IosUdpAudioBridge(hostIp: ip, port: udpPort, sessionToken: token, speakerOn: speakerOn, muted: muted)
+                let rawPort = env.udpPort ?? Int(ActorConstants.udpPort)
+                let udpPort = (rawPort > 0 && rawPort <= Int(UInt16.max)) ? UInt16(rawPort) : ActorConstants.udpPort
+                stopAudioBridge()
+                let bridge = IosUdpAudioBridge(
+                    hostIp: ip,
+                    port: udpPort,
+                    sessionToken: token,
+                    speakerOn: speakerOn,
+                    muted: muted,
+                    aecEnabled: aecEnabled
+                )
                 self.audioBridge = bridge
                 bridge.start()
             }
 
         case "AUDIO_STOP":
-            audioBridge?.stop()
-            audioBridge = nil
+            stopAudioBridge()
 
         case "SMS_RECEIVED":
             let from = env.from ?? "Message"
@@ -404,19 +499,38 @@ final class ActorClient: ObservableObject {
 
         case "ERROR":
             errorBanner = env.message ?? "Unable to place call."
+            if callState == .dialing {
+                stopCallTimer()
+                stopAudioBridge()
+                callState = .idle
+                callDurationSec = 0
+                activeNumber = ""
+                activeRequestId = nil
+                muted = false
+                speakerOn = false
+            }
 
         default:
             break
         }
     }
 
-    private func handleSocketClosed(hostIp: String) {
+    private func handleSocketClosed(task: URLSessionWebSocketTask?, hostIp: String) {
+        if let task, task !== webSocketTask {
+            return
+        }
+        let wasInCall = isInCall
         heartbeatTask?.cancel()
-        audioBridge?.stop()
-        audioBridge = nil
+        heartbeatTask = nil
+        webSocketTask?.cancel(with: .normalClosure, reason: nil)
+        webSocketTask = nil
+        stopAudioBridge()
         if callState != .idle {
             stopCallTimer()
             callState = .idle
+            callDurationSec = 0
+            muted = false
+            speakerOn = false
         }
         guard isBound, let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty else {
             if connectionState != .wrongPasscode {
@@ -425,23 +539,26 @@ final class ActorClient: ObservableObject {
             return
         }
 
+        if wasInCall || pendingHangup != nil {
+            errorBanner = "Connection dropped during call. Reconnecting to Actual phone..."
+        }
         connectionState = .reconnecting
         statusDetail = "Reconnecting to Actual phone..."
         reconnectAttempt += 1
-        let delaySec = min(15.0, pow(2.0, Double(min(reconnectAttempt, 4))))
+        let delaySec: Double = reconnectAttempt == 1 ? 0.5 : min(15.0, pow(2.0, Double(min(reconnectAttempt - 1, 4))))
         reconnectTask?.cancel()
-        reconnectTask = Task {
+        reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if self.isBound {
-                    self.connectWebSocket(ip: hostIp, pin: nil, token: token)
-                }
+                guard let self, self.isBound else { return }
+                self.connectWebSocket(ip: hostIp, pin: nil, token: token)
             }
         }
     }
 
     func placeCall(_ rawNumber: String) {
+        guard !isInCall else { return }
         let cleaned = EmergencyGuard.sanitize(rawNumber)
         guard !cleaned.isEmpty else {
             errorBanner = "Enter a phone number to call."
@@ -455,7 +572,15 @@ final class ActorClient: ObservableObject {
             errorBanner = "Waiting for your Actual phone on Wi-Fi or Hotspot."
             return
         }
+        clearPendingHangup()
+        endResetTask?.cancel()
+        endResetTask = nil
         errorBanner = nil
+        muted = false
+        speakerOn = false
+        currentCallRecorded = false
+        let reqId = UUID().uuidString
+        activeRequestId = reqId
         activeNumber = cleaned
         callDurationSec = 0
         callState = .dialing
@@ -463,61 +588,208 @@ final class ActorClient: ObservableObject {
             SignalingEnvelope(
                 type: "DIAL",
                 deviceId: deviceId,
+                token: activeSessionToken,
+                sessionToken: activeSessionToken,
                 number: cleaned,
                 simSlot: selectedSimSlot,
-                requestId: UUID().uuidString
+                requestId: reqId,
+                timestamp: Int64(Date().timeIntervalSince1970 * 1000)
             )
         )
     }
 
     func hangupCall() {
-        sendEnvelope(SignalingEnvelope(type: "HANGUP", deviceId: deviceId, reason: "user_hangup"))
-        if !activeNumber.isEmpty {
-            recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec)
+        let reqId = activeRequestId
+        let num = activeNumber
+        let slot = selectedSimSlot
+        let dur = callDurationSec
+
+        let pending = PendingHangup(
+            requestId: reqId,
+            number: num,
+            simSlot: slot,
+            reason: "user_hangup",
+            createdAt: Date()
+        )
+        pendingHangup = pending
+        sendHangupEnvelope(pending)
+        startHangupRetryLoop()
+
+        if !currentCallRecorded && !num.isEmpty {
+            recordRecent(number: num, simSlot: slot, duration: dur)
+            currentCallRecorded = true
         }
+        endResetTask?.cancel()
+        endResetTask = nil
         stopCallTimer()
-        audioBridge?.stop()
-        audioBridge = nil
+        stopAudioBridge()
+        muted = false
+        speakerOn = false
         callState = .idle
         callDurationSec = 0
+        activeNumber = ""
+        activeRequestId = nil
+    }
+
+    private func sendHangupEnvelope(_ pending: PendingHangup) {
+        let token = activeSessionToken ?? defaults.string(forKey: Keys.boundToken)
+        let hostIp = discoveredHostIp ?? defaults.string(forKey: Keys.boundHostIp) ?? ""
+        guard let task = webSocketTask, connectionState == .connected else {
+            pendingHangup?.sendFailed = true
+            errorBanner = "Couldn't reach Actual phone to end call. Reconnecting..."
+            if isBound, !hostIp.isEmpty, let savedToken = defaults.string(forKey: Keys.boundToken), !savedToken.isEmpty, connectionState != .connecting {
+                connectWebSocket(ip: hostIp, pin: nil, token: savedToken)
+            }
+            return
+        }
+
+        let envelope = SignalingEnvelope(
+            type: "HANGUP",
+            deviceId: deviceId,
+            token: token,
+            sessionToken: token,
+            number: pending.number.isEmpty ? nil : pending.number,
+            simSlot: pending.simSlot,
+            requestId: pending.requestId,
+            reason: pending.reason,
+            timestamp: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        sendEnvelope(envelope, on: task) { [weak self] error in
+            guard let self else { return }
+            Task { @MainActor in
+                if error != nil {
+                    self.pendingHangup?.sendFailed = true
+                    self.errorBanner = "Couldn't reach Actual phone to end call. Retrying..."
+                    self.handleSocketClosed(task: task, hostIp: hostIp)
+                } else {
+                    self.pendingHangup?.sendFailed = false
+                    if let banner = self.errorBanner,
+                       banner.contains("end call") || banner.contains("Connection dropped") {
+                        self.errorBanner = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func startHangupRetryLoop() {
+        hangupRetryTask?.cancel()
+        hangupRetryTask = Task { [weak self] in
+            let delaysMs: [UInt64] = [900, 1500, 2000, 2500]
+            for delay in delaysMs {
+                try? await Task.sleep(nanoseconds: delay * 1_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, let pending = self.pendingHangup else { return }
+                    if self.connectionState == .connected {
+                        self.sendHangupEnvelope(pending)
+                    }
+                }
+            }
+            await MainActor.run {
+                guard let self, let pending = self.pendingHangup else { return }
+                if pending.sendFailed {
+                    self.errorBanner = "Call may still be active on your Actual phone. Check Wi-Fi/Hotspot."
+                }
+                self.pendingHangup = nil
+                self.hangupRetryTask = nil
+            }
+        }
+    }
+
+    private func clearPendingHangup() {
+        hangupRetryTask?.cancel()
+        hangupRetryTask = nil
+        pendingHangup = nil
+    }
+
+    private func stopAudioBridge() {
+        audioBridge?.stop()
+        audioBridge = nil
     }
 
     func unpairPhones() {
+        if isInCall {
+            let pending = PendingHangup(
+                requestId: activeRequestId,
+                number: activeNumber,
+                simSlot: selectedSimSlot,
+                reason: "user_unpair",
+                createdAt: Date()
+            )
+            sendHangupEnvelope(pending)
+        }
+        clearPendingHangup()
+        endResetTask?.cancel()
+        endResetTask = nil
         reconnectTask?.cancel()
+        reconnectTask = nil
+        stopCallTimer()
+        stopAudioBridge()
+        stopBrowser()
         closeSocketOnly()
         defaults.set(false, forKey: Keys.isBound)
         defaults.removeObject(forKey: Keys.boundToken)
         isBound = false
         activeSessionToken = nil
+        activeRequestId = nil
+        activeNumber = ""
+        callState = .idle
+        callDurationSec = 0
+        muted = false
+        speakerOn = false
+        currentCallRecorded = false
         errorBanner = nil
         startDiscovery()
     }
 
-    private func sendEnvelope(_ envelope: SignalingEnvelope) {
-        guard let task = webSocketTask,
+    private func sendEnvelope(
+        _ envelope: SignalingEnvelope,
+        on targetTask: URLSessionWebSocketTask? = nil,
+        completion: ((Error?) -> Void)? = nil
+    ) {
+        guard let task = targetTask ?? webSocketTask,
               let data = try? JSONEncoder().encode(envelope),
               let json = String(data: data, encoding: .utf8) else {
+            completion?(NSError(domain: "ActorClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "WebSocket unavailable"]))
             return
         }
-        task.send(.string(json)) { _ in }
+        task.send(.string(json)) { error in
+            completion?(error)
+        }
     }
 
-    private func startHeartbeat() {
+    private func startHeartbeat(for task: URLSessionWebSocketTask, hostIp: String) {
         heartbeatTask?.cancel()
-        heartbeatTask = Task {
+        heartbeatTask = Task { [weak self] in
             var seq: Int64 = 1
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard let self, task === self.webSocketTask else { return }
                     self.sendEnvelope(
                         SignalingEnvelope(
                             type: "HEARTBEAT",
                             deviceId: self.deviceId,
                             seq: seq,
                             timestamp: Int64(Date().timeIntervalSince1970 * 1000)
-                        )
-                    )
+                        ),
+                        on: task
+                    ) { error in
+                        if error != nil {
+                            Task { @MainActor in
+                                self.handleSocketClosed(task: task, hostIp: hostIp)
+                            }
+                        }
+                    }
+                    task.sendPing { error in
+                        if error != nil {
+                            Task { @MainActor in
+                                self.handleSocketClosed(task: task, hostIp: hostIp)
+                            }
+                        }
+                    }
                 }
                 seq += 1
             }
@@ -637,18 +909,31 @@ final class IosUdpAudioBridge {
     private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: ActorConstants.sampleRate, channels: 1, interleaved: true)!
     private var txSeq: UInt32 = 0
     private var isMuted: Bool
+    private let aecEnabled: Bool
     private var running = false
     private let stateLock = NSLock()
 
-    init(hostIp: String, port: UInt16, sessionToken: String, speakerOn: Bool, muted: Bool) {
+    init(hostIp: String, port: UInt16, sessionToken: String, speakerOn: Bool, muted: Bool, aecEnabled: Bool) {
+        let safePort = NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(rawValue: ActorConstants.udpPort)!
         self.connection = NWConnection(
             host: NWEndpoint.Host(hostIp),
-            port: NWEndpoint.Port(rawValue: port)!,
+            port: safePort,
             using: .udp
         )
         self.cipher = UdpAudioCipher(authToken: sessionToken)
         self.isMuted = muted
+        self.aecEnabled = aecEnabled
         configureAudioSession(speakerOn: speakerOn)
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func isRunning() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return running
     }
 
     func setMuted(_ muted: Bool) {
@@ -676,16 +961,25 @@ final class IosUdpAudioBridge {
         engine.connect(playerNode, to: engine.mainMixerNode, format: pcmFormat)
 
         let input = engine.inputNode
-        try? input.setVoiceProcessingEnabled(true)
+        try? input.setVoiceProcessingEnabled(aecEnabled)
         let inputFormat = input.outputFormat(forBus: 0)
-        guard let converter = AVAudioConverter(from: inputFormat, to: pcmFormat) else { return }
+        guard inputFormat.sampleRate > 0,
+              inputFormat.channelCount > 0,
+              let converter = AVAudioConverter(from: inputFormat, to: pcmFormat) else {
+            stateLock.lock()
+            running = false
+            stateLock.unlock()
+            connection.cancel()
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            return
+        }
 
         input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
             guard let self else { return }
             self.stateLock.lock()
             let active = self.running && !self.isMuted
             self.stateLock.unlock()
-            guard active else { return }
+            guard active, inputFormat.sampleRate > 0 else { return }
             let frameCapacity = AVAudioFrameCount(Double(buffer.frameLength) * (ActorConstants.sampleRate / inputFormat.sampleRate)) + 16
             guard let converted = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: frameCapacity) else { return }
             var error: NSError?
@@ -721,7 +1015,7 @@ final class IosUdpAudioBridge {
         playerNode.stop()
         engine.stop()
         connection.cancel()
-        try? AVAudioSession.sharedInstance().setActive(false)
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }
 
     private func sendPcmData(_ data: Data) {
@@ -741,12 +1035,9 @@ final class IosUdpAudioBridge {
     }
 
     private func receiveNextPacket() {
-        stateLock.lock()
-        let active = running
-        stateLock.unlock()
-        guard active else { return }
+        guard isRunning() else { return }
         connection.receiveMessage { [weak self] data, _, _, _ in
-            guard let self, self.running else { return }
+            guard let self, self.isRunning() else { return }
             if let data, let (_, pcm) = self.cipher.decryptFrame(data), pcm.count >= 2 {
                 let sampleCount = pcm.count / 2
                 if let buffer = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
@@ -766,7 +1057,7 @@ final class IosUdpAudioBridge {
 
     private func configureAudioSession(speakerOn: Bool) {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
+        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
         try? session.setPreferredSampleRate(ActorConstants.sampleRate)
         try? session.setPreferredIOBufferDuration(0.02)
         try? session.setActive(true)

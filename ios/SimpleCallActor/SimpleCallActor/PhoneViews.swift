@@ -288,6 +288,8 @@ struct IosKeypadView: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .disabled(client.isInCall)
+                .accessibilityLabel("Call")
 
                 Button {
                     if !dialNumber.isEmpty {
@@ -301,6 +303,7 @@ struct IosKeypadView: View {
                 }
                 .buttonStyle(.plain)
                 .opacity(dialNumber.isEmpty ? 0.25 : 1.0)
+                .accessibilityLabel("Delete digit")
             }
             .padding(.bottom, 12)
         }
@@ -381,6 +384,7 @@ struct IosInCallScreen: View {
                     .background(Color(red: 1.0, green: 0.23, blue: 0.19))
                     .clipShape(Circle())
             }
+            .accessibilityLabel("End call")
             .padding(.bottom, 46)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

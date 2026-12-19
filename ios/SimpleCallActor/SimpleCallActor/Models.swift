@@ -154,28 +154,29 @@ final class UdpAudioCipher {
     }
 
     func decryptFrame(_ packet: Data) -> (UInt32, Data)? {
+        let data = packet.startIndex == 0 ? packet : Data(packet)
         let minLength = ActorConstants.udpHeaderSize + ActorConstants.gcmNonceSize + ActorConstants.gcmTagSize
-        guard packet.count >= minLength else { return nil }
+        guard data.count >= minLength else { return nil }
 
-        let magic = (UInt16(packet[0]) << 8) | UInt16(packet[1])
-        let version = Int(packet[2])
-        let flags = packet[3]
+        let magic = (UInt16(data[0]) << 8) | UInt16(data[1])
+        let version = Int(data[2])
+        let flags = data[3]
         guard magic == ActorConstants.udpMagic, version == ActorConstants.protocolVersion else { return nil }
 
-        let sequence = (UInt32(packet[4]) << 24) | (UInt32(packet[5]) << 16) | (UInt32(packet[6]) << 8) | UInt32(packet[7])
+        let sequence = (UInt32(data[4]) << 24) | (UInt32(data[5]) << 16) | (UInt32(data[6]) << 8) | UInt32(data[7])
         if (flags & 0x01) == 0 {
-            return (sequence, packet.subdata(in: ActorConstants.udpHeaderSize..<packet.count))
+            return (sequence, data.subdata(in: ActorConstants.udpHeaderSize..<data.count))
         }
 
-        let header = packet.subdata(in: 0..<ActorConstants.udpHeaderSize)
+        let header = data.subdata(in: 0..<ActorConstants.udpHeaderSize)
         let nonceStart = ActorConstants.udpHeaderSize
         let nonceEnd = nonceStart + ActorConstants.gcmNonceSize
-        let tagStart = packet.count - ActorConstants.gcmTagSize
+        let tagStart = data.count - ActorConstants.gcmTagSize
         guard tagStart > nonceEnd else { return nil }
 
-        let nonceData = packet.subdata(in: nonceStart..<nonceEnd)
-        let ciphertext = packet.subdata(in: nonceEnd..<tagStart)
-        let tag = packet.subdata(in: tagStart..<packet.count)
+        let nonceData = data.subdata(in: nonceStart..<nonceEnd)
+        let ciphertext = data.subdata(in: nonceEnd..<tagStart)
+        let tag = data.subdata(in: tagStart..<data.count)
 
         guard
             let nonce = try? AES.GCM.Nonce(data: nonceData),
